@@ -120,6 +120,7 @@ enum RunningState {
 
 class RyujinxController: ObservableObject {
     static var shared: RyujinxController = .init()
+    private static let gtaVTitleIds: Set<String> = ["0100B00B51230000"]
     
     private init() {}
     
@@ -232,6 +233,17 @@ class RyujinxController: ObservableObject {
         loadWithoutSave(game.titleId)
         
         var settings = perSettings[game.titleId] ?? settings
+        let requestedMemoryManager = settings.memoryManagerMode
+        var compatibilityProfile: String?
+
+        // The GTA V port has now produced an out-of-range HostTracked page-table access in
+        // unchecked mode. Keep LightningJIT and the fast host mapping, but select its masked
+        // variant for this title so a tagged/high-bit guest address cannot index past the table.
+        if Self.gtaVTitleIds.contains(game.titleId.uppercased()),
+           settings.memoryManagerMode == .hostMappedUnsafe {
+            settings.memoryManagerMode = .hostMapped
+            compatibilityProfile = "gta_v_v8_safe_host_tracked"
+        }
 
         let preferredNetworkInterfaceId = settings.multiplayerLanInterfaceId == "0"
             ? self.settings.multiplayerLanInterfaceId
@@ -249,7 +261,12 @@ class RyujinxController: ObservableObject {
         let nativeSettingsManager = NativeSettingsManager.shared
         
         let coreLogURL = (nativeSettingsManager.writeStdout.value as Bool) ? nil : redirectStdIOToFile()
-        MemoryDiagnostics.shared.startSession(coreLogURL: coreLogURL, settings: settings)
+        MemoryDiagnostics.shared.startSession(
+            coreLogURL: coreLogURL,
+            settings: settings,
+            requestedMemoryManager: requestedMemoryManager,
+            compatibilityProfile: compatibilityProfile
+        )
         
         Thread.detachNewThread {
             let response = Ryujinx.mainRyu(settings)

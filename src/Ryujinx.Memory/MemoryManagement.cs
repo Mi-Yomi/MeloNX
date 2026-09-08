@@ -68,9 +68,28 @@ namespace Ryujinx.Memory
             }
         }
 
-        public static bool TryDiscard(nint address, ulong size)
+        public static bool TryMarkReusable(nint address, ulong size)
         {
-            return OperatingSystem.IsIOS() && MemoryManagementUnix.TryDiscard(address, size);
+            if (!OperatingSystem.IsIOS())
+            {
+                return false;
+            }
+
+            bool accepted = MemoryManagementUnix.TryMarkReusable(address, size);
+            ReusableMemoryReclamationDiagnostics.RecordMark(size, accepted);
+            return accepted;
+        }
+
+        public static bool TryReuse(nint address, ulong size)
+        {
+            if (!OperatingSystem.IsIOS())
+            {
+                return false;
+            }
+
+            bool accepted = MemoryManagementUnix.TryReuse(address, size);
+            ReusableMemoryReclamationDiagnostics.RecordReuse(size, accepted);
+            return accepted;
         }
 
         public static void MapView(nint sharedMemory, ulong srcOffset, nint address, ulong size, MemoryBlock owner)

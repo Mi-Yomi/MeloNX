@@ -4,6 +4,7 @@ using System;
 using System.Diagnostics;
 using System.Numerics;
 using System.Runtime.InteropServices;
+using System.Threading;
 
 namespace Ryujinx.Cpu.Jit.HostTracked
 {
@@ -29,6 +30,7 @@ namespace Ryujinx.Cpu.Jit.HostTracked
         private readonly TrackingEventDelegate _trackingEvent;
 
         private bool _disposed;
+        private long _guardFaultCount;
 
         public nint PageTablePointer => _nativePageTable.Pointer;
 
@@ -195,7 +197,15 @@ namespace Ryujinx.Cpu.Jit.HostTracked
             }
             else
             {
-                throw new InvalidMemoryRegionException();
+                long guardFaultCount = Interlocked.Increment(ref _guardFaultCount);
+                ulong candidateGuestPageBase = address * (PageSize / sizeof(ulong));
+                ulong addressSpaceSize = (_nativePageTable.Size - _hostPageSize) * (PageSize / sizeof(ulong));
+
+                throw new InvalidMemoryRegionException(
+                    $"Host-tracked page-table guard fault: page_table_offset=0x{address:X}, " +
+                    $"candidate_guest_page_base=0x{candidateGuestPageBase:X}, " +
+                    $"host_fault_size=0x{size:X}, host_fault_write={write}, " +
+                    $"address_space_size=0x{addressSpaceSize:X}, guard_fault_count={guardFaultCount}.");
             }
         }
 

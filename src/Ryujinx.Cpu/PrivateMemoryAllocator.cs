@@ -10,7 +10,8 @@ namespace Ryujinx.Cpu
     {
         public const ulong InvalidOffset = ulong.MaxValue;
 
-        private readonly Func<MemoryBlock, ulong, ulong, bool> _discardCallback;
+        private readonly Func<MemoryBlock, ulong, ulong, bool> _markReusableCallback;
+        private readonly Func<MemoryBlock, ulong, ulong, bool> _reuseCallback;
 
         public class Block : IComparable<Block>
         {
@@ -35,6 +36,7 @@ namespace Ryujinx.Cpu
             }
 
             private readonly List<Range> _freeRanges;
+            private readonly List<Range> _reusableRanges;
             private ulong _allocatedEnd;
 
             public Block(MemoryBlock memory, ulong size)
@@ -45,6 +47,7 @@ namespace Ryujinx.Cpu
                 [
                     new(0, size)
                 ];
+                _reusableRanges = [];
             }
 
             public ulong Allocate(ulong size, ulong alignment)
@@ -95,6 +98,104 @@ namespace Ryujinx.Cpu
             public void Free(ulong offset, ulong size)
             {
                 InsertFreeRangeComingled(offset, size);
+            }
+
+            public void MarkReusable(ulong offset, ulong size)
+            {
+                ulong endOffset = offset + size;
+                int index = 0;
+
+                while (index < _reusableRanges.Count && _reusableRanges[index].Offset + _reusableRanges[index].Size < offset)
+                {
+                    index++;
+                }
+
+                while (index < _reusableRanges.Count && _reusableRanges[index].Offset <= endOffset)
+                {
+                    Range existing = _reusableRanges[index];
+                    offset = Math.Min(offset, existing.Offset);
+                    endOffset = Math.Max(endOffset, existing.Offset + existing.Size);
+                    _reusableRanges.RemoveAt(index);
+                }
+
+                _reusableRanges.Insert(index, new Range(offset, endOffset - offset));
+            }
+
+            public bool TryReuse(
+                ulong offset,
+                ulong size,
+                Func<MemoryBlock, ulong, ulong, bool> reuseCallback)
+            {
+                if (_reusableRanges.Count == 0)
+                {
+                    return true;
+                }
+
+                ulong endOffset = offset + size;
+                List<Range> overlaps = [];
+
+                for (int index = 0; index < _reusableRanges.Count; index++)
+                {
+                    Range reusable = _reusableRanges[index];
+                    ulong reusableEnd = reusable.Offset + reusable.Size;
+
+                    if (reusableEnd <= offset)
+                    {
+                        continue;
+                    }
+
+                    if (reusable.Offset >= endOffset)
+                    {
+                        break;
+                    }
+
+                    ulong overlapStart = Math.Max(offset, reusable.Offset);
+                    ulong overlapEnd = Math.Min(endOffset, reusableEnd);
+                    overlaps.Add(new Range(overlapStart, overlapEnd - overlapStart));
+                }
+
+                foreach (Range overlap in overlaps)
+                {
+                    if (!reuseCallback(Memory, overlap.Offset, overlap.Size))
+                    {
+                        return false;
+                    }
+
+                    // A later range can fail after Darwin has already accepted this one.
+                    // Retire each successful interval immediately so a retry never sends
+                    // MADV_FREE_REUSE for pages whose ownership was already reclaimed.
+                    RemoveReusableRange(overlap.Offset, overlap.Size);
+                }
+
+                return true;
+            }
+
+            private void RemoveReusableRange(ulong offset, ulong size)
+            {
+                ulong endOffset = offset + size;
+
+                for (int index = _reusableRanges.Count - 1; index >= 0; index--)
+                {
+                    Range reusable = _reusableRanges[index];
+                    ulong reusableEnd = reusable.Offset + reusable.Size;
+
+                    if (reusableEnd <= offset || reusable.Offset >= endOffset)
+                    {
+                        continue;
+                    }
+
+                    _reusableRanges.RemoveAt(index);
+
+                    if (reusableEnd > endOffset)
+                    {
+                        _reusableRanges.Insert(index, new Range(endOffset, reusableEnd - endOffset));
+                    }
+
+                    if (reusable.Offset < offset)
+                    {
+                        _reusableRanges.Insert(index, new Range(reusable.Offset, offset - reusable.Offset));
+                    }
+                }
             }
 
             private void InsertFreeRange(ulong offset, ulong size)
@@ -161,15 +262,28 @@ namespace Ryujinx.Cpu
         public PrivateMemoryAllocator(
             ulong blockAlignment,
             MemoryAllocationFlags allocationFlags,
-            Func<MemoryBlock, ulong, ulong, bool> discardCallback = null) : base(blockAlignment, allocationFlags)
+            Func<MemoryBlock, ulong, ulong, bool> markReusableCallback = null,
+            Func<MemoryBlock, ulong, ulong, bool> reuseCallback = null) : base(blockAlignment, allocationFlags)
         {
-            _discardCallback = discardCallback ??
-                (static (memory, offset, size) => memory.TryDiscard(offset, size));
+            _markReusableCallback = markReusableCallback ??
+                (static (memory, offset, size) => memory.TryMarkReusable(offset, size));
+            _reuseCallback = reuseCallback ??
+                (static (memory, offset, size) => memory.TryReuse(offset, size));
         }
 
         public PrivateMemoryAllocation Allocate(ulong size, ulong alignment, bool zeroFill = false)
         {
             Allocation allocation = Allocate(size, alignment, CreateBlock);
+
+            // MADV_FREE_REUSABLE changes Darwin's ownership accounting. Reclaim ownership
+            // before zeroing the range or exposing it through a new guest mapping.
+            if (allocation.ReusedSize != 0)
+            {
+                if (!allocation.Block.TryReuse(allocation.Offset, allocation.ReusedSize, _reuseCallback))
+                {
+                    throw new InvalidOperationException("Failed to reclaim ownership of reusable private memory.");
+                }
+            }
 
             // The never-allocated tail remains OS-zero and can stay physically uncommitted.
             // Clear only the prefix that may contain an earlier guest allocation.
@@ -190,7 +304,10 @@ namespace Ryujinx.Cpu
         {
             if (!isTotallyFree)
             {
-                _discardCallback(block.Memory, offset, size);
+                if (_markReusableCallback(block.Memory, offset, size))
+                {
+                    block.MarkReusable(offset, size);
+                }
             }
         }
     }

@@ -154,14 +154,14 @@ namespace Ryujinx.Memory
         }
 
         /// <summary>
-        /// Attempts to discard the physical pages backing a mapped range while preserving its mapping and protection.
-        /// This is a best-effort operation and is currently supported only on iOS.
-        /// The previous contents must be treated as lost after a successful call and initialized before reuse.
+        /// Attempts to mark the physical pages backing a mapped range as reusable while preserving its mapping and protection.
+        /// This is a best-effort operation and is currently supported only on iOS. A successful call must be paired with
+        /// <see cref="TryReuse"/> before the range is accessed again.
         /// </summary>
         /// <param name="offset">Starting offset of the range to discard</param>
         /// <param name="size">Size of the range to discard</param>
         /// <returns>True if the operating system accepted the discard request, false otherwise</returns>
-        public bool TryDiscard(ulong offset, ulong size)
+        public bool TryMarkReusable(ulong offset, ulong size)
         {
             nint pointer = _pointer;
             ulong pageSize = GetPageSize();
@@ -178,7 +178,39 @@ namespace Ryujinx.Memory
 
             try
             {
-                return MemoryManagement.TryDiscard(PtrAddr(pointer, offset), size);
+                return MemoryManagement.TryMarkReusable(PtrAddr(pointer, offset), size);
+            }
+            catch
+            {
+                return false;
+            }
+        }
+
+        /// <summary>
+        /// Attempts to reclaim ownership of a range previously accepted by <see cref="TryMarkReusable"/>.
+        /// This must run before the range is initialized or exposed through a new mapping.
+        /// </summary>
+        /// <param name="offset">Starting offset of the range to reuse</param>
+        /// <param name="size">Size of the range to reuse</param>
+        /// <returns>True if the operating system accepted the reuse request, false otherwise</returns>
+        public bool TryReuse(ulong offset, ulong size)
+        {
+            nint pointer = _pointer;
+            ulong pageSize = GetPageSize();
+
+            if (pointer == nint.Zero ||
+                size == 0 ||
+                offset > Size ||
+                size > Size - offset ||
+                (offset & (pageSize - 1)) != 0 ||
+                (size & (pageSize - 1)) != 0)
+            {
+                return false;
+            }
+
+            try
+            {
+                return MemoryManagement.TryReuse(PtrAddr(pointer, offset), size);
             }
             catch
             {

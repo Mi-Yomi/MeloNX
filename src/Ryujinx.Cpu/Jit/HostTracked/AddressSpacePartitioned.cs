@@ -16,7 +16,8 @@ namespace Ryujinx.Cpu.Jit.HostTracked
         private readonly List<AddressSpacePartition> _partitions;
         private readonly AddressSpacePartitionAllocator _asAllocator;
         private readonly Action<ulong, nint, ulong> _updatePtCallback;
-        private readonly Func<MemoryBlock, ulong, ulong, bool> _discardCallback;
+        private readonly Func<MemoryBlock, ulong, ulong, bool> _markReusableCallback;
+        private readonly Func<MemoryBlock, ulong, ulong, bool> _reuseCallback;
         private readonly bool _useProtectionMirrors;
 
         public AddressSpacePartitioned(
@@ -24,13 +25,15 @@ namespace Ryujinx.Cpu.Jit.HostTracked
             MemoryBlock backingMemory,
             NativePageTable nativePageTable,
             bool useProtectionMirrors,
-            Func<MemoryBlock, ulong, ulong, bool> discardCallback = null)
+            Func<MemoryBlock, ulong, ulong, bool> markReusableCallback = null,
+            Func<MemoryBlock, ulong, ulong, bool> reuseCallback = null)
         {
             _backingMemory = backingMemory;
             _partitions = [];
             _asAllocator = new(tracking, nativePageTable.Read, _partitions);
             _updatePtCallback = nativePageTable.Update;
-            _discardCallback = discardCallback;
+            _markReusableCallback = markReusableCallback;
+            _reuseCallback = reuseCallback;
             _useProtectionMirrors = useProtectionMirrors;
         }
 
@@ -391,7 +394,13 @@ namespace Ryujinx.Cpu.Jit.HostTracked
 
         private AddressSpacePartition CreateAsPartition(ulong va, ulong size)
         {
-            return new(CreateAsPartitionAllocation(va, size), _backingMemory, va, size, _discardCallback);
+            return new(
+                CreateAsPartitionAllocation(va, size),
+                _backingMemory,
+                va,
+                size,
+                _markReusableCallback,
+                _reuseCallback);
         }
 
         public AddressSpacePartitionAllocation CreateAsPartitionAllocation(ulong va, ulong size)

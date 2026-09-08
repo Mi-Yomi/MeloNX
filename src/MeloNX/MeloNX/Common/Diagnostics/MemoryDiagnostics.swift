@@ -16,8 +16,10 @@ nonisolated final class MemoryDiagnostics: @unchecked Sendable {
     // headroom remains for a transient Metal allocation and repeat before the next burst.
     private let lowAvailableMemory: UInt64 = 1536 * 1024 * 1024
     private let criticalAvailableMemory: UInt64 = 1024 * 1024 * 1024
+    private let emergencyAvailableMemory: UInt64 = 256 * 1024 * 1024
     private let lowTrimRepeatInterval: TimeInterval = 20
     private let criticalTrimRepeatInterval: TimeInterval = 6
+    private let emergencyTrimRepeatInterval: TimeInterval = 2
     private var timer: DispatchSourceTimer?
     private var observers: [NSObjectProtocol] = []
     private var file: FileHandle?
@@ -28,6 +30,7 @@ nonisolated final class MemoryDiagnostics: @unchecked Sendable {
     private var lowSampleStreak = 0
     private var lastAcceptedTrimUptime: TimeInterval = -Double.infinity
     private var lastAcceptedCriticalTrimUptime: TimeInterval = -Double.infinity
+    private var lastAcceptedEmergencyTrimUptime: TimeInterval = -Double.infinity
     private var managedCrashMarkerLock = os_unfair_lock_s()
     private var managedCrashMarkerFD: Int32 = -1
     private let managedCrashEntryRecord = Array("{\"schema_version\":1,\"event\":\"managed_crash_entry\"}\n".utf8)
@@ -58,9 +61,9 @@ nonisolated final class MemoryDiagnostics: @unchecked Sendable {
         }
 
         CallbackManager.register(name: "managed_crash") { data in
-            // CallbackRegistry pins managed bytes only for the duration of this call.
-            // CallbackData.data copies them before returning across the ABI boundary.
-            Self.shared.recordManagedCrashPayload(data.data)
+            // The managed buffer is pinned for this callback. Append it directly to the
+            // pre-opened crash file before NativeAOT can terminate the process.
+            Self.shared.writeManagedCrashPayload(data)
         }
     }
 
@@ -74,7 +77,12 @@ nonisolated final class MemoryDiagnostics: @unchecked Sendable {
     }
 
     @MainActor
-    func startSession(coreLogURL: URL?, settings: Options) {
+    func startSession(
+        coreLogURL: URL?,
+        settings: Options,
+        requestedMemoryManager: MemoryManagerMode? = nil,
+        compatibilityProfile: String? = nil
+    ) {
         let jit = JitCacheSettings.launchSelection
         let launchSettings = LaunchSettingsMetadata(
             resolutionScale: settings.resScale,
@@ -127,11 +135,12 @@ nonisolated final class MemoryDiagnostics: @unchecked Sendable {
                 lowSampleStreak = 0
                 lastAcceptedTrimUptime = -Double.infinity
                 lastAcceptedCriticalTrimUptime = -Double.infinity
+                lastAcceptedEmergencyTrimUptime = -Double.infinity
                 try openManagedCrashMarker(in: directory)
                 try openSegment()
 
                 var header: [String: Any] = [
-                    "schema_version": 4,
+                    "schema_version": 5,
                     "event": "session_start",
                     "time_utc": Self.timestamp(),
                     "device_model": metadata.model,
@@ -143,8 +152,10 @@ nonisolated final class MemoryDiagnostics: @unchecked Sendable {
                     "extended_virtual_addressing_entitlement": metadata.extendedVirtualAddressing,
                     "memory_pressure_low_available_bytes": lowAvailableMemory,
                     "memory_pressure_critical_available_bytes": criticalAvailableMemory,
+                    "memory_pressure_emergency_available_bytes": emergencyAvailableMemory,
                     "memory_pressure_low_repeat_seconds": lowTrimRepeatInterval,
                     "memory_pressure_critical_repeat_seconds": criticalTrimRepeatInterval,
+                    "memory_pressure_emergency_repeat_seconds": emergencyTrimRepeatInterval,
                     "resolution_scale": metadata.launchSettings.resolutionScale,
                     "scaling_filter": metadata.launchSettings.scalingFilter,
                     "scaling_filter_raw": metadata.launchSettings.scalingFilterRaw,
@@ -163,7 +174,10 @@ nonisolated final class MemoryDiagnostics: @unchecked Sendable {
                     "max_anisotropy": metadata.launchSettings.maxAnisotropy,
                     "memory_manager": metadata.launchSettings.memoryManager,
                     "memory_manager_raw": metadata.launchSettings.memoryManagerRaw,
+                    "memory_manager_requested": (requestedMemoryManager ?? settings.memoryManagerMode).displayName,
+                    "memory_manager_requested_raw": Int((requestedMemoryManager ?? settings.memoryManagerMode).rawValue),
                     "expand_ram_requested": metadata.launchSettings.expandRAMRequested,
+                    "expand_ram_effective": false,
                     "effective_guest_memory_gib": 4,
                     "graphics_debug": metadata.launchSettings.graphicsDebug,
                     "debug_logging": metadata.launchSettings.debugLogging,
@@ -185,8 +199,16 @@ nonisolated final class MemoryDiagnostics: @unchecked Sendable {
                     "pressure_descriptor_trim_enabled": true,
                     "pressure_managed_gc_enabled": true,
                     "jit_pressure_snapshots_in_core_log": true,
-                    "jit_usage_in_memory_samples": true
+                    "jit_usage_in_memory_samples": true,
+                    "reusable_memory_lifecycle_enabled": true,
+                    "reusable_memory_usage_in_samples": true,
+                    "host_tracked_safe_full_address_mask": true,
+                    "managed_crash_two_stage_direct_write": true,
+                    "memory_pressure_emergency_tier_enabled": true
                 ]
+                if let compatibilityProfile {
+                    header["compatibility_profile"] = compatibilityProfile
+                }
                 if let sourceCommit = metadata.sourceCommit {
                     header["source_commit"] = sourceCommit
                 }
@@ -258,66 +280,40 @@ nonisolated final class MemoryDiagnostics: @unchecked Sendable {
         while Darwin.fsync(descriptor) != 0 && errno == EINTR {}
     }
 
-    private func recordManagedCrashPayload(_ payload: Data?) {
-        if DispatchQueue.getSpecific(key: queueKey) == true {
-            writeManagedCrashRecord(payload)
-        } else {
-            // The managed process can terminate immediately after its AppDomain callback returns.
-            // Synchronously persist and fsync this marker before crossing back into NativeAOT.
-            queue.sync { writeManagedCrashRecord(payload) }
-        }
-    }
+    private func writeManagedCrashPayload(_ payload: CallbackData) {
+        guard let baseAddress = payload.ptr, payload.len > 0 else { return }
 
-    private func writeManagedCrashRecord(_ payload: Data?) {
-        guard file != nil else { return }
+        os_unfair_lock_lock(&managedCrashMarkerLock)
+        defer { os_unfair_lock_unlock(&managedCrashMarkerLock) }
 
-        var record: [String: Any] = [:]
-        if let payload,
-           let decoded = try? JSONSerialization.jsonObject(with: payload) as? [String: Any] {
-            record = decoded
-        } else {
-            record["managed_payload_decode_error"] = true
-        }
+        let descriptor = managedCrashMarkerFD
+        guard descriptor >= 0 else { return }
 
-        if let schema = record.removeValue(forKey: "schema_version") {
-            record["managed_crash_schema_version"] = schema
-        }
-        if let managedTime = record["time_utc"] {
-            record["managed_time_utc"] = managedTime
-        }
+        var offset = 0
+        let count = Int(payload.len)
+        while offset < count {
+            let result = Darwin.write(
+                descriptor,
+                baseAddress.advanced(by: offset),
+                count - offset
+            )
 
-        let availableMemory = UInt64(os_proc_available_memory())
-        record["event"] = "managed_crash"
-        record["time_utc"] = Self.timestamp()
-        record["elapsed_seconds"] = (ProcessInfo.processInfo.systemUptime - startedAtUptime).rounded()
-        record["os_proc_available_memory_bytes"] = availableMemory
-        record["managed_payload_bytes"] = payload?.count ?? 0
-
-        var info = task_vm_info_data_t()
-        let capacity = MemoryLayout<task_vm_info_data_t>.stride / MemoryLayout<integer_t>.stride
-        var count = mach_msg_type_number_t(capacity)
-        let result = withUnsafeMutablePointer(to: &info) { pointer in
-            pointer.withMemoryRebound(to: integer_t.self, capacity: capacity) {
-                task_info(mach_task_self_, task_flavor_t(TASK_VM_INFO), $0, &count)
+            if result > 0 {
+                offset += result
+            } else if result < 0 && errno == EINTR {
+                continue
+            } else {
+                return
             }
         }
 
-        if result == KERN_SUCCESS {
-            sampledPeak = max(sampledPeak, info.phys_footprint)
-            record["phys_footprint_bytes"] = info.phys_footprint
-            record["session_sampled_peak_bytes"] = sampledPeak
-            record["process_phys_footprint_peak_bytes"] = max(0, info.ledger_phys_footprint_peak)
-            appendTaskVmInfo(info, infoCount: count, availableMemory: availableMemory, to: &record)
-        } else {
-            record["task_info_error"] = result
+        var newline: UInt8 = 0x0a
+        withUnsafeBytes(of: &newline) { buffer in
+            guard let newlineAddress = buffer.baseAddress else { return }
+            while Darwin.write(descriptor, newlineAddress, 1) < 0 && errno == EINTR {}
         }
 
-        do {
-            try writeRecord(record)
-        } catch {
-            // Avoid Foundation error formatting in the fatal path; make one final sync attempt.
-            try? file?.synchronize()
-        }
+        while Darwin.fsync(descriptor) != 0 && errno == EINTR {}
     }
 
     /// Copy a stable snapshot on the same queue that serializes sample writes.
@@ -411,6 +407,7 @@ nonisolated final class MemoryDiagnostics: @unchecked Sendable {
             "os_proc_available_memory_bytes": availableMemory
         ]
         appendJitCacheUsage(to: &record)
+        appendReusableMemoryReclamationUsage(to: &record)
         if let pressure = evaluateMemoryPressure(event: event, availableMemory: availableMemory) {
             record["gpu_trim_request"] = pressure.level
             record["gpu_trim_source"] = pressure.source
@@ -448,6 +445,23 @@ nonisolated final class MemoryDiagnostics: @unchecked Sendable {
         }
     }
 
+    private func appendReusableMemoryReclamationUsage(to record: inout [String: Any]) {
+        let usage = Ryujinx.getReusableMemoryReclamationUsage()
+        record["reusable_reclamation_available"] = usage.available
+        record["reusable_mark_requests"] = usage.markRequests
+        record["reusable_mark_successes"] = usage.markSuccesses
+        record["reusable_mark_requested_bytes"] = usage.markRequestedBytes
+        record["reusable_mark_accepted_bytes"] = usage.markAcceptedBytes
+        record["reusable_reuse_requests"] = usage.reuseRequests
+        record["reusable_reuse_successes"] = usage.reuseSuccesses
+        record["reusable_reuse_requested_bytes"] = usage.reuseRequestedBytes
+        record["reusable_reuse_accepted_bytes"] = usage.reuseAcceptedBytes
+
+        if usage.queryStatus < 0 {
+            record["reusable_reclamation_query_status"] = usage.queryStatus
+        }
+    }
+
     private func appendTaskVmInfo(
         _ info: task_vm_info_data_t,
         infoCount: mach_msg_type_number_t,
@@ -482,6 +496,23 @@ nonisolated final class MemoryDiagnostics: @unchecked Sendable {
 
     private func evaluateMemoryPressure(event: String, availableMemory: UInt64) -> (level: String, source: String, result: Int32)? {
         let now = ProcessInfo.processInfo.systemUptime
+
+        if (event == "sample" || event == "memory_warning"),
+           availableMemory <= emergencyAvailableMemory {
+            lowSampleStreak = 0
+            guard now - lastAcceptedEmergencyTrimUptime >= emergencyTrimRepeatInterval else {
+                return nil
+            }
+
+            let source: Int32 = event == "memory_warning" ? 2 : 1
+            let result = Ryujinx.reportMemoryPressure(availableBytes: availableMemory, severity: 2, source: source)
+            if result > 0 {
+                lastAcceptedTrimUptime = now
+                lastAcceptedCriticalTrimUptime = now
+                lastAcceptedEmergencyTrimUptime = now
+            }
+            return ("emergency", event == "memory_warning" ? "uikit_warning" : "available_memory", result)
+        }
 
         if event == "memory_warning", now - lastAcceptedCriticalTrimUptime >= criticalTrimRepeatInterval {
             let result = Ryujinx.reportMemoryPressure(availableBytes: availableMemory, severity: 2, source: 2)

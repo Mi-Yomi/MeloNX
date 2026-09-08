@@ -38,6 +38,7 @@ Project Docs
 - [GTA V: настройки и диагностическая v5](GTA-V-V5-DIAGNOSTICS-2026-09-04.ru.md)
 - [GTA V: профиль выживания памяти v6](GTA-V-V6-MEMORY-SURVIVAL-2026-09-04.ru.md)
 - [GTA V: восстановление производительности и защита lifetime v7](GTA-V-V7-PERFORMANCE-SURVIVAL-2026-09-04.ru.md)
+- [MeloNX / GTA V: handoff v7 → v8 и Franklin transition](GTA-V-CODEX-HANDOFF-V7-TO-V8-2026-09-04.ru.md)
 - [План эксперимента GTA V](GTAV-EXPERIMENT.ru.md)
 - [Исследование GTA V](GTA-V-RESEARCH.ru.md)
 

@@ -224,9 +224,14 @@ namespace Ryujinx.Cpu.Jit.HostTracked
             MemoryBlock backingMemory,
             ulong address,
             ulong size,
-            Func<MemoryBlock, ulong, ulong, bool> discardCallback = null)
+            Func<MemoryBlock, ulong, ulong, bool> markReusableCallback = null,
+            Func<MemoryBlock, ulong, ulong, bool> reuseCallback = null)
         {
-            _privateMemoryAllocator = new PrivateMemoryAllocator(DefaultBlockAlignment, MemoryAllocationFlags.Mirrorable, discardCallback);
+            _privateMemoryAllocator = new PrivateMemoryAllocator(
+                DefaultBlockAlignment,
+                MemoryAllocationFlags.Mirrorable,
+                markReusableCallback,
+                reuseCallback);
             _mappingTree = new AddressIntrusiveRedBlackTree<Mapping>();
             _privateTree = new AddressIntrusiveRedBlackTree<PrivateMapping>();
             _treeLock = new ReaderWriterLockSlim();

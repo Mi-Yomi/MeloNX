@@ -44,8 +44,8 @@ jobs:
         run: |
           dotnet test src/Ryujinx.Tests/Ryujinx.Tests.csproj \
             --configuration Release \
-            --filter 'FullyQualifiedName~TextureGroupLifecycleTests|FullyQualifiedName~AutoDeleteCacheTests|FullyQualifiedName~MoltenVKConfigurationTests|FullyQualifiedName~CacheEvictionPolicyTests|FullyQualifiedName~DescriptorPoolSizingTests|FullyQualifiedName~VulkanMemoryTrimPolicyTests' \
-            --logger 'trx;LogFileName=gta-v7-regressions.trx' \
+            --filter 'FullyQualifiedName~TextureGroupLifecycleTests|FullyQualifiedName~AutoDeleteCacheTests|FullyQualifiedName~MoltenVKConfigurationTests|FullyQualifiedName~CacheEvictionPolicyTests|FullyQualifiedName~DescriptorPoolSizingTests|FullyQualifiedName~VulkanMemoryTrimPolicyTests|FullyQualifiedName~PrivateMemoryAllocatorTests|FullyQualifiedName~PrivateMappingInitializationTests' \
+            --logger 'trx;LogFileName=gta-v8-regressions.trx' \
             --results-directory artifacts/test-results
 
       - name: Build package for re-signing

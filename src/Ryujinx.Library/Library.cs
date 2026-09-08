@@ -67,18 +67,38 @@ using System.Threading.Tasks;
 using Ryujinx.Common.Callbacks;
 using Ryujinx.Input.Native;
 using Ryujinx.HLE.Utilities;
+using Ryujinx.Memory;
 
 namespace Ryujinx.Library 
 {
     [JsonSourceGenerationOptions(PropertyNamingPolicy = JsonKnownNamingPolicy.SnakeCaseLower)]
+    [JsonSerializable(typeof(ManagedCrashMinimalPayload))]
     [JsonSerializable(typeof(ManagedCrashPayload))]
     internal partial class ManagedCrashJsonContext : JsonSerializerContext
     {
     }
 
+    internal sealed class ManagedCrashMinimalPayload
+    {
+        public int SchemaVersion { get; init; }
+        public string Event { get; init; } = string.Empty;
+        public string DiagnosticStage { get; init; } = string.Empty;
+        public string Origin { get; init; } = string.Empty;
+        public bool IsTerminating { get; init; }
+        public string TimeUtc { get; init; } = string.Empty;
+        public string ExceptionType { get; init; } = string.Empty;
+        public string ExceptionMessage { get; init; } = string.Empty;
+        public string ExceptionStack { get; init; } = string.Empty;
+        public int Hresult { get; init; }
+        public int ManagedThreadId { get; init; }
+        public string ManagedThreadName { get; init; } = string.Empty;
+    }
+
     internal sealed class ManagedCrashPayload
     {
         public int SchemaVersion { get; init; }
+        public string Event { get; init; } = string.Empty;
+        public string DiagnosticStage { get; init; } = string.Empty;
         public string Origin { get; init; } = string.Empty;
         public bool IsTerminating { get; init; }
         public string TimeUtc { get; init; } = string.Empty;
@@ -97,6 +117,14 @@ namespace Ryujinx.Library
         public int JitCacheUsedBytes { get; init; }
         public int JitCacheFreeBytes { get; init; }
         public int JitCacheAddressHighWaterBytes { get; init; }
+        public long ReusableMarkRequests { get; init; }
+        public long ReusableMarkSuccesses { get; init; }
+        public long ReusableMarkRequestedBytes { get; init; }
+        public long ReusableMarkAcceptedBytes { get; init; }
+        public long ReusableReuseRequests { get; init; }
+        public long ReusableReuseSuccesses { get; init; }
+        public long ReusableReuseRequestedBytes { get; init; }
+        public long ReusableReuseAcceptedBytes { get; init; }
         public string GpuSnapshot { get; init; } = string.Empty;
     }
 
@@ -227,8 +255,18 @@ namespace Ryujinx.Library
                 // exception text contains multi-byte UTF-8 characters.
                 string message = LimitDiagnosticText(exception?.Message ?? exceptionObject?.ToString() ?? "unknown", 1024);
                 string stack = LimitDiagnosticText(exception?.StackTrace ?? "stack_unavailable", 10000);
+
+                TryReportMinimalManagedFailure(
+                    exception,
+                    origin,
+                    isTerminating,
+                    exceptionType,
+                    message,
+                    stack);
+
                 string gpuSnapshot = "unavailable";
                 bool jitCacheAvailable = DualMappedJitCacheDiagnostics.TryGetUsage(out DualMappedJitCacheUsage jitUsage);
+                ReusableMemoryReclamationUsage reclamationUsage = ReusableMemoryReclamationDiagnostics.GetUsage();
 
                 try
                 {
@@ -241,7 +279,9 @@ namespace Ryujinx.Library
 
                 ManagedCrashPayload payload = new()
                 {
-                    SchemaVersion = 2,
+                    SchemaVersion = 3,
+                    Event = "managed_crash_payload",
+                    DiagnosticStage = "enriched",
                     Origin = origin,
                     IsTerminating = isTerminating,
                     TimeUtc = DateTimeOffset.UtcNow.ToString("O", CultureInfo.InvariantCulture),
@@ -260,6 +300,14 @@ namespace Ryujinx.Library
                     JitCacheUsedBytes = jitUsage.UsedBytes,
                     JitCacheFreeBytes = jitUsage.FreeBytes,
                     JitCacheAddressHighWaterBytes = jitUsage.AddressHighWaterBytes,
+                    ReusableMarkRequests = reclamationUsage.MarkRequests,
+                    ReusableMarkSuccesses = reclamationUsage.MarkSuccesses,
+                    ReusableMarkRequestedBytes = reclamationUsage.MarkRequestedBytes,
+                    ReusableMarkAcceptedBytes = reclamationUsage.MarkAcceptedBytes,
+                    ReusableReuseRequests = reclamationUsage.ReuseRequests,
+                    ReusableReuseSuccesses = reclamationUsage.ReuseSuccesses,
+                    ReusableReuseRequestedBytes = reclamationUsage.ReuseRequestedBytes,
+                    ReusableReuseAcceptedBytes = reclamationUsage.ReuseAcceptedBytes,
                     GpuSnapshot = gpuSnapshot,
                 };
 
@@ -309,6 +357,44 @@ namespace Ryujinx.Library
             finally
             {
                 Interlocked.Exchange(ref _fatalHandlerRunning, 0);
+            }
+        }
+
+        private static void TryReportMinimalManagedFailure(
+            Exception exception,
+            string origin,
+            bool isTerminating,
+            string exceptionType,
+            string message,
+            string stack)
+        {
+            try
+            {
+                ManagedCrashMinimalPayload payload = new()
+                {
+                    SchemaVersion = 3,
+                    Event = "managed_crash_payload",
+                    DiagnosticStage = "minimal",
+                    Origin = origin,
+                    IsTerminating = isTerminating,
+                    TimeUtc = DateTimeOffset.UtcNow.ToString("O", CultureInfo.InvariantCulture),
+                    ExceptionType = exceptionType,
+                    ExceptionMessage = message,
+                    ExceptionStack = stack,
+                    Hresult = exception?.HResult ?? 0,
+                    ManagedThreadId = Environment.CurrentManagedThreadId,
+                    ManagedThreadName = Thread.CurrentThread.Name ?? string.Empty,
+                };
+
+                byte[] callbackPayload = JsonSerializer.SerializeToUtf8Bytes(
+                    payload,
+                    ManagedCrashJsonContext.Default.ManagedCrashMinimalPayload);
+
+                TryInvokeManagedCrashCallback(callbackPayload);
+            }
+            catch
+            {
+                // The fixed entry marker was already persisted before this best-effort payload.
             }
         }
 
@@ -403,6 +489,57 @@ namespace Ryujinx.Library
             }
         }
 
+        /// <summary>
+        /// Copies cumulative iOS reusable-memory syscall counters for native diagnostics.
+        /// These counters show whether the lifecycle is active; task_vm_info remains the
+        /// source of truth for the number of pages currently marked reusable.
+        /// </summary>
+        [UnmanagedCallersOnly(EntryPoint = "get_reusable_memory_reclamation_usage")]
+        public static unsafe int GetReusableMemoryReclamationUsage(
+            ulong* markRequests,
+            ulong* markSuccesses,
+            ulong* markRequestedBytes,
+            ulong* markAcceptedBytes,
+            ulong* reuseRequests,
+            ulong* reuseSuccesses,
+            ulong* reuseRequestedBytes,
+            ulong* reuseAcceptedBytes)
+        {
+            if (markRequests == null || markSuccesses == null ||
+                markRequestedBytes == null || markAcceptedBytes == null ||
+                reuseRequests == null || reuseSuccesses == null ||
+                reuseRequestedBytes == null || reuseAcceptedBytes == null)
+            {
+                return -1;
+            }
+
+            try
+            {
+                ReusableMemoryReclamationUsage usage = ReusableMemoryReclamationDiagnostics.GetUsage();
+                *markRequests = (ulong)usage.MarkRequests;
+                *markSuccesses = (ulong)usage.MarkSuccesses;
+                *markRequestedBytes = (ulong)usage.MarkRequestedBytes;
+                *markAcceptedBytes = (ulong)usage.MarkAcceptedBytes;
+                *reuseRequests = (ulong)usage.ReuseRequests;
+                *reuseSuccesses = (ulong)usage.ReuseSuccesses;
+                *reuseRequestedBytes = (ulong)usage.ReuseRequestedBytes;
+                *reuseAcceptedBytes = (ulong)usage.ReuseAcceptedBytes;
+                return 1;
+            }
+            catch
+            {
+                *markRequests = 0;
+                *markSuccesses = 0;
+                *markRequestedBytes = 0;
+                *markAcceptedBytes = 0;
+                *reuseRequests = 0;
+                *reuseSuccesses = 0;
+                *reuseRequestedBytes = 0;
+                *reuseAcceptedBytes = 0;
+                return -1;
+            }
+        }
+
         [UnmanagedCallersOnly(EntryPoint = "report_memory_pressure")]
         public static int ReportMemoryPressure(ulong availableMemoryBytes, int severity, int source)
         {
@@ -418,6 +555,17 @@ namespace Ryujinx.Library
                         $"JIT cache pressure snapshot: severity={severity}, source={source}, " +
                         $"capacity={usage.CapacityBytes}, used={usage.UsedBytes}, free={usage.FreeBytes}, " +
                         $"address_high_water={usage.AddressHighWaterBytes}.");
+                }
+
+                if (accepted)
+                {
+                    ReusableMemoryReclamationUsage reclamation = ReusableMemoryReclamationDiagnostics.GetUsage();
+                    Logger.Warning?.Print(
+                        LogClass.Cpu,
+                        $"Reusable memory pressure snapshot: mark={reclamation.MarkSuccesses}/{reclamation.MarkRequests}, " +
+                        $"mark_bytes={reclamation.MarkAcceptedBytes}/{reclamation.MarkRequestedBytes}, " +
+                        $"reuse={reclamation.ReuseSuccesses}/{reclamation.ReuseRequests}, " +
+                        $"reuse_bytes={reclamation.ReuseAcceptedBytes}/{reclamation.ReuseRequestedBytes}.");
                 }
 
                 return accepted ? 1 : 0;

@@ -56,6 +56,8 @@ namespace Ryujinx.Memory
 
         public const int MADV_DONTNEED = 4;
         public const int MADV_FREE_DARWIN = 5;
+        public const int MADV_FREE_REUSABLE_DARWIN = 7;
+        public const int MADV_FREE_REUSE_DARWIN = 8;
         public const int MADV_REMOVE = 9;
 
         [LibraryImport("libc", EntryPoint = "mmap", SetLastError = true)]

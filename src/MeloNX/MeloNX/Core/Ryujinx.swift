@@ -20,6 +20,19 @@ nonisolated struct JitCacheUsageSnapshot: Sendable {
     let addressHighWaterBytes: UInt64
 }
 
+nonisolated struct ReusableMemoryReclamationSnapshot: Sendable {
+    let available: Bool
+    let queryStatus: Int32
+    let markRequests: UInt64
+    let markSuccesses: UInt64
+    let markRequestedBytes: UInt64
+    let markAcceptedBytes: UInt64
+    let reuseRequests: UInt64
+    let reuseSuccesses: UInt64
+    let reuseRequestedBytes: UInt64
+    let reuseAcceptedBytes: UInt64
+}
+
 final class Ryujinx {
     static var emulationView: MTKView?
     
@@ -62,6 +75,40 @@ final class Ryujinx {
             usedBytes: usedBytes,
             freeBytes: freeBytes,
             addressHighWaterBytes: addressHighWaterBytes
+        )
+    }
+
+    nonisolated static func getReusableMemoryReclamationUsage() -> ReusableMemoryReclamationSnapshot {
+        var markRequests: UInt64 = 0
+        var markSuccesses: UInt64 = 0
+        var markRequestedBytes: UInt64 = 0
+        var markAcceptedBytes: UInt64 = 0
+        var reuseRequests: UInt64 = 0
+        var reuseSuccesses: UInt64 = 0
+        var reuseRequestedBytes: UInt64 = 0
+        var reuseAcceptedBytes: UInt64 = 0
+        let status = get_reusable_memory_reclamation_usage(
+            &markRequests,
+            &markSuccesses,
+            &markRequestedBytes,
+            &markAcceptedBytes,
+            &reuseRequests,
+            &reuseSuccesses,
+            &reuseRequestedBytes,
+            &reuseAcceptedBytes
+        )
+
+        return ReusableMemoryReclamationSnapshot(
+            available: status == 1,
+            queryStatus: status,
+            markRequests: markRequests,
+            markSuccesses: markSuccesses,
+            markRequestedBytes: markRequestedBytes,
+            markAcceptedBytes: markAcceptedBytes,
+            reuseRequests: reuseRequests,
+            reuseSuccesses: reuseSuccesses,
+            reuseRequestedBytes: reuseRequestedBytes,
+            reuseAcceptedBytes: reuseAcceptedBytes
         )
     }
     
@@ -498,6 +545,18 @@ nonisolated fileprivate func get_jit_cache_usage(
     _ usedBytes: UnsafeMutablePointer<UInt64>,
     _ freeBytes: UnsafeMutablePointer<UInt64>,
     _ addressHighWaterBytes: UnsafeMutablePointer<UInt64>
+) -> Int32
+
+@_silgen_name("get_reusable_memory_reclamation_usage")
+nonisolated fileprivate func get_reusable_memory_reclamation_usage(
+    _ markRequests: UnsafeMutablePointer<UInt64>,
+    _ markSuccesses: UnsafeMutablePointer<UInt64>,
+    _ markRequestedBytes: UnsafeMutablePointer<UInt64>,
+    _ markAcceptedBytes: UnsafeMutablePointer<UInt64>,
+    _ reuseRequests: UnsafeMutablePointer<UInt64>,
+    _ reuseSuccesses: UnsafeMutablePointer<UInt64>,
+    _ reuseRequestedBytes: UnsafeMutablePointer<UInt64>,
+    _ reuseAcceptedBytes: UnsafeMutablePointer<UInt64>
 ) -> Int32
 
 @_silgen_name("get_dlc_nca_list")

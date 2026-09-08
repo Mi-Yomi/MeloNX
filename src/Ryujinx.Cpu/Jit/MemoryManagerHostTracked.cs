@@ -50,7 +50,7 @@ namespace Ryujinx.Cpu.Jit
         /// <param name="unsafeMode">True if unmanaged access should not be masked (unsafe), false otherwise.</param>
         /// <param name="invalidAccessHandler">Optional function to handle invalid memory accesses</param>
         public MemoryManagerHostTracked(MemoryBlock backingMemory, ulong addressSpaceSize, bool unsafeMode, InvalidAccessHandler invalidAccessHandler)
-            : this(backingMemory, addressSpaceSize, unsafeMode, invalidAccessHandler, null)
+            : this(backingMemory, addressSpaceSize, unsafeMode, invalidAccessHandler, null, null)
         {
         }
 
@@ -59,7 +59,18 @@ namespace Ryujinx.Cpu.Jit
             ulong addressSpaceSize,
             bool unsafeMode,
             InvalidAccessHandler invalidAccessHandler,
-            Func<MemoryBlock, ulong, ulong, bool> discardCallback)
+            Func<MemoryBlock, ulong, ulong, bool> markReusableCallback)
+            : this(backingMemory, addressSpaceSize, unsafeMode, invalidAccessHandler, markReusableCallback, null)
+        {
+        }
+
+        internal MemoryManagerHostTracked(
+            MemoryBlock backingMemory,
+            ulong addressSpaceSize,
+            bool unsafeMode,
+            InvalidAccessHandler invalidAccessHandler,
+            Func<MemoryBlock, ulong, ulong, bool> markReusableCallback,
+            Func<MemoryBlock, ulong, ulong, bool> reuseCallback)
         {
             bool useProtectionMirrors = MemoryBlock.GetPageSize() > PageSize;
 
@@ -91,7 +102,13 @@ namespace Ryujinx.Cpu.Jit
 
             _pages = new ManagedPageFlags(asBits);
             _nativePageTable = new(asSize);
-            _addressSpace = new(Tracking, backingMemory, _nativePageTable, useProtectionMirrors, discardCallback);
+            _addressSpace = new(
+                Tracking,
+                backingMemory,
+                _nativePageTable,
+                useProtectionMirrors,
+                markReusableCallback,
+                reuseCallback);
         }
 
         public override ReadOnlySequence<byte> GetReadOnlySequence(ulong va, int size, bool tracked = false)

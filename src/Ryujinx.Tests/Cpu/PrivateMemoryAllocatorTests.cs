@@ -1,6 +1,7 @@
 using NUnit.Framework;
 using Ryujinx.Cpu;
 using Ryujinx.Memory;
+using System;
 using System.Collections.Generic;
 
 namespace Ryujinx.Tests.Cpu
@@ -80,16 +81,16 @@ namespace Ryujinx.Tests.Cpu
         }
 
         [Test]
-        public void PartialBlockFreeRequestsDiscardButWholeBlockFreeDoesNot()
+        public void PartialBlockFreeRequestsReusableMarkButWholeBlockFreeDoesNot()
         {
-            List<(MemoryBlock Memory, ulong Offset, ulong Size)> discardRequests = [];
+            List<(MemoryBlock Memory, ulong Offset, ulong Size)> markRequests = [];
 
             using PrivateMemoryAllocator allocator = new(
                 8 * PageSize,
                 MemoryAllocationFlags.Mirrorable,
                 (memory, offset, size) =>
                 {
-                    discardRequests.Add((memory, offset, size));
+                    markRequests.Add((memory, offset, size));
                     return true;
                 });
 
@@ -100,18 +101,192 @@ namespace Ryujinx.Tests.Cpu
 
             first.Dispose();
 
-            Assert.That(discardRequests, Has.Count.EqualTo(1));
+            Assert.That(markRequests, Has.Count.EqualTo(1));
             Assert.Multiple(() =>
             {
-                Assert.That(discardRequests[0].Memory, Is.SameAs(block));
-                Assert.That(discardRequests[0].Offset, Is.EqualTo(0UL));
-                Assert.That(discardRequests[0].Size, Is.EqualTo(PageSize));
+                Assert.That(markRequests[0].Memory, Is.SameAs(block));
+                Assert.That(markRequests[0].Offset, Is.EqualTo(0UL));
+                Assert.That(markRequests[0].Size, Is.EqualTo(PageSize));
             });
 
             second.Dispose();
 
-            Assert.That(discardRequests, Has.Count.EqualTo(1),
-                "Destroying a wholly free backing block should replace a redundant discard request.");
+            Assert.That(markRequests, Has.Count.EqualTo(1),
+                "Destroying a wholly free backing block should replace a redundant reusable mark request.");
+        }
+
+        [Test]
+        public void ReusedRangeReclaimsDarwinOwnershipBeforeItIsReturned()
+        {
+            List<string> lifecycle = [];
+
+            using PrivateMemoryAllocator allocator = new(
+                8 * PageSize,
+                MemoryAllocationFlags.Mirrorable,
+                (memory, offset, size) =>
+                {
+                    lifecycle.Add($"mark:{offset:X}:{size:X}");
+                    return true;
+                },
+                (memory, offset, size) =>
+                {
+                    lifecycle.Add($"reuse:{offset:X}:{size:X}");
+                    return true;
+                });
+
+            PrivateMemoryAllocation first = allocator.Allocate(PageSize, PageSize);
+            PrivateMemoryAllocation neighbour = allocator.Allocate(PageSize, PageSize);
+
+            first.Dispose();
+            PrivateMemoryAllocation replacement = allocator.Allocate(PageSize, PageSize, zeroFill: true);
+
+            Assert.That(lifecycle, Is.EqualTo(new[]
+            {
+                $"mark:0:{PageSize:X}",
+                $"reuse:0:{PageSize:X}",
+            }));
+
+            replacement.Dispose();
+            neighbour.Dispose();
+        }
+
+        [Test]
+        public void FreshTailDoesNotRequestDarwinReuse()
+        {
+            int reuseRequests = 0;
+
+            using PrivateMemoryAllocator allocator = new(
+                8 * PageSize,
+                MemoryAllocationFlags.Mirrorable,
+                (memory, offset, size) => true,
+                (memory, offset, size) =>
+                {
+                    reuseRequests++;
+                    return true;
+                });
+
+            PrivateMemoryAllocation first = allocator.Allocate(PageSize, PageSize);
+            PrivateMemoryAllocation fresh = allocator.Allocate(PageSize, PageSize);
+
+            Assert.That(reuseRequests, Is.Zero);
+
+            first.Dispose();
+            fresh.Dispose();
+        }
+
+        [Test]
+        public void FailedReusableMarkDoesNotRequireReuse()
+        {
+            int reuseRequests = 0;
+
+            using PrivateMemoryAllocator allocator = new(
+                8 * PageSize,
+                MemoryAllocationFlags.Mirrorable,
+                (memory, offset, size) => false,
+                (memory, offset, size) =>
+                {
+                    reuseRequests++;
+                    return true;
+                });
+
+            PrivateMemoryAllocation first = allocator.Allocate(PageSize, PageSize);
+            PrivateMemoryAllocation neighbour = allocator.Allocate(PageSize, PageSize);
+            first.Dispose();
+
+            PrivateMemoryAllocation replacement = allocator.Allocate(PageSize, PageSize, zeroFill: true);
+
+            Assert.That(reuseRequests, Is.Zero);
+
+            replacement.Dispose();
+            neighbour.Dispose();
+        }
+
+        [Test]
+        public void FailedReuseDoesNotExposeReusableMemory()
+        {
+            using PrivateMemoryAllocator allocator = new(
+                8 * PageSize,
+                MemoryAllocationFlags.Mirrorable,
+                (memory, offset, size) => true,
+                (memory, offset, size) => false);
+
+            PrivateMemoryAllocation first = allocator.Allocate(PageSize, PageSize);
+            PrivateMemoryAllocation neighbour = allocator.Allocate(PageSize, PageSize);
+            first.Dispose();
+
+            Assert.Throws<InvalidOperationException>(() => allocator.Allocate(PageSize, PageSize, zeroFill: true));
+
+            neighbour.Dispose();
+        }
+
+        [Test]
+        public void ReusableRangeTrackingPreservesUnclaimedSides()
+        {
+            PrivateMemoryAllocator.Block block = new(null, 4 * PageSize);
+            List<(ulong Offset, ulong Size)> reuseRequests = [];
+
+            block.MarkReusable(0, 3 * PageSize);
+
+            Assert.That(block.TryReuse(
+                PageSize,
+                PageSize,
+                (memory, offset, size) =>
+                {
+                    reuseRequests.Add((offset, size));
+                    return true;
+                }), Is.True);
+
+            Assert.That(block.TryReuse(
+                0,
+                3 * PageSize,
+                (memory, offset, size) =>
+                {
+                    reuseRequests.Add((offset, size));
+                    return true;
+                }), Is.True);
+
+            Assert.That(reuseRequests, Is.EqualTo(new[]
+            {
+                (PageSize, PageSize),
+                (0UL, PageSize),
+                (2 * PageSize, PageSize),
+            }));
+        }
+
+        [Test]
+        public void PartialReuseFailureRetiresOnlyAcceptedIntervals()
+        {
+            PrivateMemoryAllocator.Block block = new(null, 4 * PageSize);
+            List<(ulong Offset, ulong Size)> reuseRequests = [];
+            int attempts = 0;
+
+            block.MarkReusable(0, PageSize);
+            block.MarkReusable(2 * PageSize, PageSize);
+
+            Assert.That(block.TryReuse(
+                0,
+                3 * PageSize,
+                (memory, offset, size) =>
+                {
+                    reuseRequests.Add((offset, size));
+                    return ++attempts != 2;
+                }), Is.False);
+
+            Assert.That(block.TryReuse(
+                0,
+                3 * PageSize,
+                (memory, offset, size) =>
+                {
+                    reuseRequests.Add((offset, size));
+                    return true;
+                }), Is.True);
+
+            Assert.That(reuseRequests, Is.EqualTo(new[]
+            {
+                (0UL, PageSize),
+                (2 * PageSize, PageSize),
+                (2 * PageSize, PageSize),
+            }));
         }
     }
 }

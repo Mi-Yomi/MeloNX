@@ -41,14 +41,14 @@ namespace Ryujinx.Tests.Cpu
         }
 
         [Test]
-        public void CrossPartitionUnmapDefersDiscardUntilLiveViewsArePreserved()
+        public void CrossPartitionUnmapDefersReusableMarkUntilLiveViewsArePreserved()
         {
             const ulong PartitionSize = 1UL << 25;
             const byte LeftValue = 0x35;
             const byte RightValue = 0x7a;
 
             using MemoryBlock backing = new(0x20000, MemoryAllocationFlags.Reserve);
-            List<(ulong Offset, ulong Size)> discardRequests = [];
+            List<(ulong Offset, ulong Size)> markRequests = [];
             MemoryManagerHostTracked memory = null;
 
             memory = new MemoryManagerHostTracked(
@@ -58,7 +58,7 @@ namespace Ryujinx.Tests.Cpu
                 null,
                 (block, offset, size) =>
                 {
-                    discardRequests.Add((offset, size));
+                    markRequests.Add((offset, size));
 
                     Assert.That(memory.GetSpan(PartitionSize - GuestPageSize, 1)[0], Is.EqualTo(LeftValue));
                     Assert.That(memory.GetSpan(PartitionSize + (2 * GuestPageSize), 1)[0], Is.EqualTo(RightValue));
@@ -79,8 +79,48 @@ namespace Ryujinx.Tests.Cpu
 
                 memory.Unmap(PartitionSize, GuestPageSize);
 
-                Assert.That(discardRequests, Has.Count.EqualTo(1));
-                Assert.That(discardRequests[0].Size, Is.EqualTo(MemoryBlock.GetPageSize()));
+                Assert.That(markRequests, Has.Count.EqualTo(1));
+                Assert.That(markRequests[0].Size, Is.EqualTo(MemoryBlock.GetPageSize()));
+            }
+            finally
+            {
+                memory.DecrementReferenceCount();
+            }
+        }
+
+        [Test]
+        public void PrivateRemapPairsReusableMarkAndReuse()
+        {
+            using MemoryBlock backing = new(0x20000, MemoryAllocationFlags.Reserve);
+            List<string> lifecycle = [];
+            MemoryManagerHostTracked memory = new(
+                backing,
+                1UL << 32,
+                false,
+                null,
+                (block, offset, size) =>
+                {
+                    lifecycle.Add($"mark:{offset:X}:{size:X}");
+                    return true;
+                },
+                (block, offset, size) =>
+                {
+                    lifecycle.Add($"reuse:{offset:X}:{size:X}");
+                    return true;
+                });
+
+            memory.IncrementReferenceCount();
+
+            try
+            {
+                ulong hostPageSize = MemoryBlock.GetPageSize();
+                MapFreshHeap(memory, GuestAddress, 2 * hostPageSize);
+                memory.Unmap(GuestAddress, hostPageSize);
+                MapFreshHeap(memory, GuestAddress, hostPageSize);
+
+                Assert.That(lifecycle, Has.Count.EqualTo(2));
+                Assert.That(lifecycle[0], Does.StartWith("mark:"));
+                Assert.That(lifecycle[1], Does.StartWith("reuse:"));
             }
             finally
             {

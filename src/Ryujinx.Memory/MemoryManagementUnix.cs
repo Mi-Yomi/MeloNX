@@ -2,6 +2,7 @@ using System;
 using System.Collections.Concurrent;
 using System.Runtime.InteropServices;
 using System.Runtime.Versioning;
+using System.Threading;
 using static Ryujinx.Memory.MemoryManagerUnixHelper;
 
 namespace Ryujinx.Memory
@@ -11,6 +12,8 @@ namespace Ryujinx.Memory
     [SupportedOSPlatform("ios")]
     static class MemoryManagementUnix
     {
+        private const int DarwinEagain = 35;
+        private const int ReusableAdviceAttempts = 4;
         private static readonly ConcurrentDictionary<nint, ulong> _allocations = new();
 
         public static nint Allocate(ulong size, bool forJit)
@@ -108,9 +111,34 @@ namespace Ryujinx.Memory
             }
         }
 
-        public static bool TryDiscard(nint address, ulong size)
+        public static bool TryMarkReusable(nint address, ulong size)
         {
-            return madvise(address, size, MADV_FREE_DARWIN) == 0;
+            return TryReusableAdvice(address, size, MADV_FREE_REUSABLE_DARWIN);
+        }
+
+        public static bool TryReuse(nint address, ulong size)
+        {
+            return TryReusableAdvice(address, size, MADV_FREE_REUSE_DARWIN);
+        }
+
+        private static bool TryReusableAdvice(nint address, ulong size, int advice)
+        {
+            for (int attempt = 0; attempt < ReusableAdviceAttempts; attempt++)
+            {
+                if (madvise(address, size, advice) == 0)
+                {
+                    return true;
+                }
+
+                if (Marshal.GetLastPInvokeError() != DarwinEagain)
+                {
+                    return false;
+                }
+
+                Thread.Yield();
+            }
+
+            return false;
         }
 
         public static bool Reprotect(nint address, ulong size, MemoryPermission permission)
